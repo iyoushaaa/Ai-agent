@@ -94,8 +94,11 @@ class CloudHybridStore:
                         "created_at": row.get("created_at"),
                         "storage": "supabase_pgvector",
                     }
-            except Exception:
-                pass
+            except Exception as e:
+                         detail = e.read().decode("utf-8", "ignore") if hasattr(e, "read") else str(e)
+                         print("[Supabase Error]", repr(e), detail, flush=True)
+        else:
+              print("[Supabase Disabled] url_set=", bool(self.supabase_url), "key_set=", bool(self.supabase_key), flush=True)
 
         item = {
             "id": str(uuid.uuid4()),
