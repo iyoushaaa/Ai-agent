@@ -1,27 +1,25 @@
+import json
 import os
-from typing import Dict
-from dotenv import load_dotenv
+from typing import Any, Dict, List
+
 from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from .agents import EwanaOrchestrator
-from .storage import CloudHybridStore
+from .storage import HybridMemoryStore
+from .upgrader import PullRequestUpgrader
 
-load_dotenv()
-
-SHARED_SECRET = os.getenv("DEVICE_SHARED_SECRET", "dev_secret_change_me")
-app = FastAPI(title="Ewana Personal Assistant Cloud Brain")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
-
-store = CloudHybridStore()
+app = FastAPI(title="Ewana Cloud Brain v2")
+store = HybridMemoryStore()
 orchestrator = EwanaOrchestrator(store)
+upgrader = PullRequestUpgrader()
 connected_devices: Dict[str, WebSocket] = {}
 
 
-def verify_secret(x_device_secret: str = Header(default="")) -> None:
-    if SHARED_SECRET and x_device_secret != SHARED_SECRET:
-        raise HTTPException(status_code=401, detail="Invalid device secret.")
+def verify_secret(provided: str) -> None:
+    expected = (os.getenv("DEVICE_SHARED_SECRET") or "").strip()
+    if expected and provided.strip() != expected:
+        raise HTTPException(status_code=401, detail="Invalid device secret")
 
 
 class ChatRequest(BaseModel):
@@ -42,70 +40,97 @@ class TimetableCreate(BaseModel):
     notes: str = ""
 
 
+class UpgradeProposal(BaseModel):
+    file_path: str
+    new_content: str
+    title: str
+    summary: str = ""
+
+
+async def broadcast_event(event: Dict[str, Any]) -> None:
+    dead: List[str] = []
+    text = json.dumps(event)
+    for dev_id, ws in connected_devices.items():
+        try:
+            await ws.send_text(text)
+        except Exception:
+            dead.append(dev_id)
+    for d in dead:
+        connected_devices.pop(d, None)
+
+
 @app.get("/health")
-def health():
+def health() -> Dict[str, Any]:
     return {
         "status": "ok",
         "assistant": "Ewana",
-        "connected_devices": list(connected_devices.keys()),
+        "version": "2.0",
         "ai_connected": orchestrator.client is not None,
+        "supabase_configured": store.cloud_ready,
+        "connected_devices": list(connected_devices.keys()),
+        "upgrader": upgrader.status(),
     }
 
 
 @app.post("/api/chat")
-def chat(req: ChatRequest, x_device_secret: str = Header(default="")):
+async def chat(req: ChatRequest, x_device_secret: str = Header(default="")) -> Dict[str, Any]:
     verify_secret(x_device_secret)
-    lower = req.message.strip().lower()
-    if any(k in lower for k in ("remember", "note that", "save this", "don't forget", "postponed", "rescheduled")):
-        try:
-            saved = store.add_memory("general", req.message.strip())
-            print("[Memory Save]", saved, flush=True)
-        except Exception as e:
-            print("[Memory Save Error]", e, flush=True)
-    return orchestrator.respond(req.message, in_call=req.in_call, screen_context=req.screen_context)
-
+    result = orchestrator.respond(req.message, in_call=req.in_call, screen_context=req.screen_context)
+    if result.get("memory_saved"):
+        await broadcast_event({"event": "memory_saved", "data": result["memory_saved"]})
+    return result
 
 
 @app.get("/api/memories")
-def list_memories(q: str = "", x_device_secret: str = Header(default="")):
+def list_memories(q: str = "", x_device_secret: str = Header(default="")) -> Dict[str, Any]:
     verify_secret(x_device_secret)
-    return {"memories": store.search_memories(q, limit=25)}
+    return {"memories": store.search_memories(q, limit=30)}
 
 
 @app.post("/api/memories")
-def create_memory(req: MemoryCreate, x_device_secret: str = Header(default="")):
+async def create_memory(req: MemoryCreate, x_device_secret: str = Header(default="")) -> Dict[str, Any]:
     verify_secret(x_device_secret)
-    return store.add_memory(req.category, req.content)
+    saved = store.add_memory(req.category, req.content)
+    await broadcast_event({"event": "memory_saved", "data": saved})
+    return saved
+
+
+@app.delete("/api/memories/{memory_id}")
+async def remove_memory(memory_id: str, x_device_secret: str = Header(default="")) -> Dict[str, Any]:
+    verify_secret(x_device_secret)
+    ok = store.delete_memory(memory_id)
+    if ok:
+        await broadcast_event({"event": "memory_deleted", "id": memory_id})
+    return {"deleted": ok, "id": memory_id}
 
 
 @app.get("/api/timetable")
-def get_timetable(x_device_secret: str = Header(default="")):
+def get_timetable(x_device_secret: str = Header(default="")) -> Dict[str, Any]:
     verify_secret(x_device_secret)
     return {"items": store.list_timetable()}
 
 
 @app.post("/api/timetable")
-def add_timetable(req: TimetableCreate, x_device_secret: str = Header(default="")):
+async def add_timetable(req: TimetableCreate, x_device_secret: str = Header(default="")) -> Dict[str, Any]:
     verify_secret(x_device_secret)
-    return store.add_timetable_item(req.title, req.start_time, req.end_time, req.notes)
+    item = store.add_timetable(req.title, req.start_time, req.end_time, req.notes)
+    await broadcast_event({"event": "timetable_added", "data": item})
+    return item
+
+
+@app.post("/api/upgrade/propose")
+def propose_upgrade(req: UpgradeProposal, x_device_secret: str = Header(default="")) -> Dict[str, Any]:
+    verify_secret(x_device_secret)
+    return upgrader.propose_file_pr(req.file_path, req.new_content, req.title, req.summary)
 
 
 @app.websocket("/ws/device/{device_id}")
-async def device_sync_socket(ws: WebSocket, device_id: str, secret: str = ""):
-    if SHARED_SECRET and secret != SHARED_SECRET:
-        await ws.close(code=1008)
-        return
+async def device_socket(ws: WebSocket, device_id: str) -> None:
     await ws.accept()
     connected_devices[device_id] = ws
     try:
         while True:
-            payload = await ws.receive_json()
-            target = payload.get("target_device")
-            if target and target in connected_devices:
-                await connected_devices[target].send_json({"from_device": device_id, **payload})
-            else:
-                for did, peer in list(connected_devices.items()):
-                    if did != device_id:
-                        await peer.send_json({"from_device": device_id, **payload})
+            raw = await ws.receive_text()
+            await broadcast_event({"event": "device_ping", "from": device_id, "payload": raw[:200]})
     except WebSocketDisconnect:
         connected_devices.pop(device_id, None)

@@ -16,7 +16,13 @@ import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
+import android.provider.AlarmClock
 import android.speech.tts.TextToSpeech
+import android.view.HapticFeedbackConstants
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.OvershootInterpolator
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -42,6 +48,49 @@ class FloatingOrbService : Service(), TextToSpeech.OnInitListener {
     private var tts: TextToSpeech? = null
     private var recognizer: SpeechRecognizer? = null
     private var pendingScreenContext: String = ""
+    private var orbView: TextView? = null
+    private var pulseX: ObjectAnimator? = null
+    private var pulseY: ObjectAnimator? = null
+    private fun setOrbState(state: String) {
+        val view = orbView ?: return
+        pulseX?.cancel(); pulseY?.cancel()
+        val fill = when (state) {
+            "listening" -> "#0EA5E9"
+            "thinking" -> "#6366F1"
+            "speaking" -> "#10B981"
+            "call" -> "#475569"
+            else -> "#2563EB"
+        }
+        view.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.parseColor(fill))
+            setStroke(4, Color.parseColor("#BFDBFE"))
+        }
+        val peak = if (state == "listening" || state == "thinking") 1.16f else 1.06f
+        val dur = if (state == "listening") 480L else 1300L
+        pulseX = ObjectAnimator.ofFloat(view, "scaleX", 1f, peak).apply { duration = dur; repeatCount = ValueAnimator.INFINITE; repeatMode = ValueAnimator.REVERSE; start() }
+        pulseY = ObjectAnimator.ofFloat(view, "scaleY", 1f, peak).apply { duration = dur; repeatCount = ValueAnimator.INFINITE; repeatMode = ValueAnimator.REVERSE; start() }
+    }
+    private fun runDeviceAction(action: JSONObject?) {
+        if (action == null) return
+        when (action.optString("type")) {
+            "set_timer" -> {
+                val secs = action.optInt("seconds", 60)
+                val i = Intent(AlarmClock.ACTION_SET_TIMER).apply {
+                    putExtra(AlarmClock.EXTRA_LENGTH, secs)
+                    putExtra(AlarmClock.EXTRA_MESSAGE, action.optString("label", "Ewana Timer"))
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                runCatching { startActivity(i) }
+            }
+            "open_app" -> {
+                val v = action.optString("value")
+                val i = if (v.startsWith("android.")) Intent(v) else packageManager.getLaunchIntentForPackage(v)
+                i?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (i != null) runCatching { startActivity(i) }
+            }
+        }
+    }
     private val mainHandler = Handler(Looper.getMainLooper())
     private val http = OkHttpClient.Builder()
         .connectTimeout(25, TimeUnit.SECONDS)
@@ -139,6 +188,8 @@ class FloatingOrbService : Service(), TextToSpeech.OnInitListener {
         chatPanel.addView(replyView)
         chatPanel.addView(inputBox)
         chatPanel.addView(btnRow)
+        orbView = orb
+        setOrbState("idle")
         rootView.addView(orb)
         rootView.addView(chatPanel)
         val params = WindowManager.LayoutParams(
@@ -167,7 +218,22 @@ class FloatingOrbService : Service(), TextToSpeech.OnInitListener {
                 }
                 MotionEvent.ACTION_UP -> {
                     if (kotlin.math.abs(event.rawX - touchX) < 12 && kotlin.math.abs(event.rawY - touchY) < 12) {
-                        chatPanel.visibility = if (chatPanel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+                        orb.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                        if (chatPanel.visibility == View.VISIBLE) {
+                            chatPanel.animate().alpha(0f).scaleX(0.92f).scaleY(0.92f).setDuration(140).withEndAction { chatPanel.visibility = View.GONE }.start()
+                        } else {
+                            chatPanel.alpha = 0f; chatPanel.scaleX = 0.92f; chatPanel.scaleY = 0.92f; chatPanel.visibility = View.VISIBLE
+                            chatPanel.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(180).setInterpolator(OvershootInterpolator(1.1f)).start()
+                        }
+                    } else {
+                        val sw = resources.displayMetrics.widthPixels
+                        val snapX = if (params.x + orb.width / 2 < sw / 2) 24 else sw - orb.width - 24
+                        ValueAnimator.ofInt(params.x, snapX).apply {
+                            duration = 200
+                            interpolator = DecelerateInterpolator()
+                            addUpdateListener { anim -> params.x = anim.animatedValue as Int; runCatching { wm.updateViewLayout(rootView, params) } }
+                            start()
+                        }
                     }
                     true
                 }
@@ -187,15 +253,16 @@ class FloatingOrbService : Service(), TextToSpeech.OnInitListener {
             return
         }
         mainHandler.post {
-            recognizer?.destroy()
+            pulseX?.cancel(); pulseY?.cancel()
+        recognizer?.destroy()
             recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
                 setRecognitionListener(object : RecognitionListener {
-                    override fun onReadyForSpeech(params: Bundle?) { replyView.text = "Listening..." }
+                    override fun onReadyForSpeech(params: Bundle?) { setOrbState("listening"); replyView.text = "Listening..." }
                     override fun onBeginningOfSpeech() {}
                     override fun onRmsChanged(rmsdB: Float) {}
                     override fun onBufferReceived(buffer: ByteArray?) {}
                     override fun onEndOfSpeech() { replyView.text = "Processing voice..." }
-                    override fun onError(error: Int) { replyView.text = "Mic error ($error). Try again." }
+                    override fun onError(error: Int) { setOrbState("idle"); replyView.text = "Mic error ($error). Try again." }
                     override fun onPartialResults(partialResults: Bundle?) {}
                     override fun onEvent(eventType: Int, params: Bundle?) {}
                     override fun onResults(results: Bundle?) {
@@ -222,6 +289,7 @@ class FloatingOrbService : Service(), TextToSpeech.OnInitListener {
         val baseUrl = prefs.getString("backend_url", "https://ai-agent-ue2u.onrender.com")!!.trimEnd('/')
         val secret = prefs.getString("device_secret", "")!!
         val inCall = CallStateHelper.isUserInCall(this)
+        setOrbState(if (inCall) "call" else "thinking")
         replyView.text = if (inCall) "In Call (Silent Mode)..." else "Thinking..."
         Thread {
             try {
@@ -241,7 +309,9 @@ class FloatingOrbService : Service(), TextToSpeech.OnInitListener {
                     val silentOnly = inCall || parsed.optString("delivery_mode") == "SILENT_TEXT_BUBBLE"
                     mainHandler.post {
                         replyView.text = if (silentOnly) "[Silent] $reply" else reply
-                        if (!silentOnly) tts?.speak(reply, TextToSpeech.QUEUE_FLUSH, null, "ewana_tts")
+                        runDeviceAction(parsed.optJSONObject("action"))
+                        if (!silentOnly) { setOrbState("speaking"); tts?.speak(reply, TextToSpeech.QUEUE_FLUSH, null, "ewana_tts") } else setOrbState("call")
+                        mainHandler.postDelayed({ setOrbState(if (CallStateHelper.isUserInCall(this@FloatingOrbService)) "call" else "idle") }, 2400)
                     }
                 }
             } catch (e: Exception) {
@@ -256,6 +326,7 @@ class FloatingOrbService : Service(), TextToSpeech.OnInitListener {
 
     override fun onDestroy() {
         super.onDestroy()
+        pulseX?.cancel(); pulseY?.cancel()
         recognizer?.destroy()
         tts?.shutdown()
         if (::rootView.isInitialized) wm.removeView(rootView)

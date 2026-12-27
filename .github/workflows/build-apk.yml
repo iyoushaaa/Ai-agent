@@ -1,36 +1,43 @@
-name: Build Ewana Android APK
+name: Build Ewana Android APK & Verify Backend
 
 on:
   push:
-    branches: [ main ]
+    branches: [ "main", "ewana-self-upgrade" ]
+  pull_request:
+    branches: [ "main" ]
   workflow_dispatch:
 
 jobs:
-  build:
+  check-backend:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
-          java-version: '17'
-          distribution: 'temurin'
+          python-version: "3.11"
+      - name: Syntax check backend
+        run: python -m compileall -q backend/app
 
-      - name: Setup Gradle 8.7
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.7'
-
-      - name: Build Debug APK
+  build-apk:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
         working-directory: android-app
-        run: |
-          printf "android.useAndroidX=true\norg.gradle.jvmargs=-Xmx2048m\n" > gradle.properties
-          gradle assembleDebug --no-daemon
-
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+      - name: Enable AndroidX
+        run: echo "android.useAndroidX=true" > gradle.properties
+      - name: Build Debug APK
+        run: gradle assembleDebug --no-daemon
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ewana-debug-apk
+          name: app-debug
           path: android-app/app/build/outputs/apk/debug/app-debug.apk

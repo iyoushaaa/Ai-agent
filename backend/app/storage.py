@@ -1,5 +1,6 @@
 import json
 import os
+import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime, timezone
@@ -11,49 +12,53 @@ try:
 except ImportError:
     genai = None
 
-DATA_FILE = Path(os.getenv("LOCAL_STORE_PATH", "ewana_local_store.json"))
+STORE_FILE = Path(os.getenv("LOCAL_STORE_PATH", "ewana_local_store.json"))
 
 
-class CloudHybridStore:
-    """Persistent Supabase + pgvector semantic store with graceful local JSON fallback."""
-
+class HybridMemoryStore:
     def __init__(self) -> None:
-        self.supabase_url = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
-        self.supabase_key = os.getenv("SUPABASE_KEY", "").strip()
-        self.api_key = os.getenv("GEMINI_API_KEY", "").strip()
-        self.embed_model = os.getenv("GEMINI_EMBED_MODEL", "text-embedding-004")
+        self.url = (os.getenv("SUPABASE_URL") or "").strip().rstrip("/")
+        self.key = (os.getenv("SUPABASE_KEY") or "").strip()
+        self.embed_model = os.getenv("GEMINI_EMBED_MODEL", "text-embedding-004").strip()
+        self.api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
         self.client = genai.Client(api_key=self.api_key) if (genai and self.api_key) else None
-        self.data: Dict[str, List[Dict[str, Any]]] = {"memories": [], "timetable": []}
+        self._embed_warned = False
+        self.local: Dict[str, List[Dict[str, Any]]] = {"memories": [], "timetable": []}
         self._load_local()
 
     @property
-    def cloud_enabled(self) -> bool:
-        return bool(self.supabase_url and self.supabase_key)
+    def cloud_ready(self) -> bool:
+        return bool(self.url and self.key)
 
     def _load_local(self) -> None:
-        if DATA_FILE.exists():
+        if STORE_FILE.exists():
             try:
-                self.data = json.loads(DATA_FILE.read_text(encoding="utf-8"))
+                self.local = json.loads(STORE_FILE.read_text(encoding="utf-8"))
             except Exception:
-                self.data = {"memories": [], "timetable": []}
+                self.local = {"memories": [], "timetable": []}
 
     def _save_local(self) -> None:
         try:
-            DATA_FILE.write_text(json.dumps(self.data, indent=2), encoding="utf-8")
-        except Exception:
-            pass
+            STORE_FILE.write_text(json.dumps(self.local, indent=2), encoding="utf-8")
+        except Exception as exc:
+            print("[Local Save Error]", exc, flush=True)
 
-    def _supabase_req(self, method: str, path: str, body: Any = None, prefer: str = "") -> Any:
-        url = self.supabase_url + "/rest/v1/" + path.lstrip("/")
-        headers = {
-            "apikey": self.supabase_key,
-            "Authorization": "Bearer " + self.supabase_key,
+    def _headers(self, prefer: str = "") -> Dict[str, str]:
+        hdrs = {
+            "apikey": self.key,
             "Content-Type": "application/json",
         }
+        # Legacy JWT service_role keys use Bearer auth; newer sb_secret_ keys use apikey header.
+        if self.key.count(".") == 2:
+            hdrs["Authorization"] = "Bearer " + self.key
         if prefer:
-            headers["Prefer"] = prefer
-        data = json.dumps(body).encode("utf-8") if body is not None else None
-        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+            hdrs["Prefer"] = prefer
+        return hdrs
+
+    def _req(self, method: str, endpoint: str, body: Any = None, prefer: str = "") -> Any:
+        target = self.url + "/rest/v1/" + endpoint.lstrip("/")
+        payload = json.dumps(body).encode("utf-8") if body is not None else None
+        req = urllib.request.Request(target, data=payload, headers=self._headers(prefer), method=method)
         with urllib.request.urlopen(req, timeout=12) as resp:
             raw = resp.read().decode("utf-8")
             return json.loads(raw) if raw else None
@@ -62,84 +67,102 @@ class CloudHybridStore:
         if not self.client or not text.strip():
             return None
         try:
-            res = self.client.models.embed_content(
-                model=self.embed_model,
-                contents=text.strip(),
-            )
+            res = self.client.models.embed_content(model=self.embed_model, contents=text.strip())
             if hasattr(res, "embeddings") and res.embeddings:
                 return list(res.embeddings[0].values)
             if hasattr(res, "embedding") and res.embedding:
                 return list(res.embedding.values)
-        except Exception:
-            return None
+        except Exception as exc:
+            if not self._embed_warned:
+                print("[Embed Warning]", exc, flush=True)
+                self._embed_warned = True
         return None
 
-    def add_memory(self, category: str, content: str) -> Dict[str, Any]:
-        clean_cat = category.strip() or "general"
-        clean_content = content.strip()
-        embedding = self._embed(clean_content)
+    def _log_err(self, tag: str, exc: Exception) -> None:
+        detail = exc.read().decode("utf-8", "ignore") if hasattr(exc, "read") else str(exc)
+        print(tag, repr(exc), detail, flush=True)
 
-        if self.cloud_enabled:
+    def add_memory(self, category: str, content: str) -> Dict[str, Any]:
+        cat = (category or "general").strip() or "general"
+        txt = content.strip()
+        vec = self._embed(txt)
+        if self.cloud_ready:
             try:
-                payload: Dict[str, Any] = {"category": clean_cat, "content": clean_content}
-                if embedding:
-                    payload["embedding"] = embedding
-                rows = self._supabase_req("POST", "memories", payload, prefer="return=representation")
+                body: Dict[str, Any] = {"category": cat, "content": txt}
+                if vec and len(vec) == 768:
+                    body["embedding"] = vec
+                rows = self._req("POST", "memories", body, prefer="return=representation")
                 if rows:
-                    row = rows[0]
+                    r = rows[0]
                     return {
-                        "id": row.get("id"),
-                        "category": row.get("category"),
-                        "content": row.get("content"),
-                        "created_at": row.get("created_at"),
+                        "id": r.get("id"),
+                        "category": r.get("category"),
+                        "content": r.get("content"),
+                        "created_at": r.get("created_at"),
                         "storage": "supabase_pgvector",
                     }
-            except Exception as e:
-                         detail = e.read().decode("utf-8", "ignore") if hasattr(e, "read") else str(e)
-                         print("[Supabase Error]", repr(e), detail, flush=True)
+            except Exception as exc:
+                self._log_err("[Supabase Write Error]", exc)
         else:
-              print("[Supabase Disabled] url_set=", bool(self.supabase_url), "key_set=", bool(self.supabase_key), flush=True)
+            print("[Supabase Disabled] url_set=", bool(self.url), "key_set=", bool(self.key), flush=True)
 
         item = {
             "id": str(uuid.uuid4()),
-            "category": clean_cat,
-            "content": clean_content,
+            "category": cat,
+            "content": txt,
             "created_at": datetime.now(timezone.utc).isoformat(),
             "storage": "local_fallback",
         }
-        self.data["memories"].insert(0, item)
+        self.local.setdefault("memories", []).insert(0, item)
         self._save_local()
         return item
 
-    def search_memories(self, query: str = "", limit: int = 6) -> List[Dict[str, Any]]:
-        q = query.strip()
-        if self.cloud_enabled:
+    def search_memories(self, query: str = "", limit: int = 20) -> List[Dict[str, Any]]:
+        q = (query or "").strip()
+        if self.cloud_ready:
             try:
                 if q:
                     vec = self._embed(q)
-                    if vec:
-                        rows = self._supabase_req(
+                    if vec and len(vec) == 768:
+                        rows = self._req(
                             "POST",
                             "rpc/match_memories",
                             {"query_embedding": vec, "match_count": limit},
                         )
                         if rows:
                             return rows
-                return self._supabase_req(
-                    "GET",
-                    "memories?select=id,category,content,created_at&order=created_at.desc&limit=" + str(limit),
-                ) or []
-            except Exception:
-                pass
+                ep = "memories?select=id,category,content,created_at&order=created_at.desc&limit=" + str(limit)
+                rows = self._req("GET", ep)
+                if isinstance(rows, list):
+                    if q:
+                        ql = q.lower()
+                        return [r for r in rows if ql in (r.get("content", "") + r.get("category", "")).lower()]
+                    return rows
+            except Exception as exc:
+                self._log_err("[Supabase Read Error]", exc)
 
-        items = self.data["memories"]
-        if not q:
-            return items[:limit]
-        ql = q.lower()
-        matched = [m for m in items if ql in m["content"].lower() or ql in m["category"].lower()]
-        return (matched or items)[:limit]
+        items = self.local.get("memories", [])
+        if q:
+            ql = q.lower()
+            items = [r for r in items if ql in (r.get("content", "") + r.get("category", "")).lower()]
+        return items[:limit]
 
-    def add_timetable_item(self, title: str, start_time: str, end_time: str, notes: str = "") -> Dict[str, Any]:
+    def delete_memory(self, memory_id: str) -> bool:
+        mid = memory_id.strip()
+        if not mid:
+            return False
+        if self.cloud_ready:
+            try:
+                self._req("DELETE", "memories?id=eq." + urllib.parse.quote(mid))
+                return True
+            except Exception as exc:
+                self._log_err("[Supabase Delete Error]", exc)
+        before = len(self.local.get("memories", []))
+        self.local["memories"] = [m for m in self.local.get("memories", []) if m.get("id") != mid]
+        self._save_local()
+        return len(self.local["memories"]) < before
+
+    def add_timetable(self, title: str, start_time: str, end_time: str, notes: str = "") -> Dict[str, Any]:
         payload = {
             "title": title.strip(),
             "start_time": start_time.strip(),
@@ -147,23 +170,24 @@ class CloudHybridStore:
             "notes": notes.strip(),
             "completed": False,
         }
-        if self.cloud_enabled:
+        if self.cloud_ready:
             try:
-                rows = self._supabase_req("POST", "timetable_items", payload, prefer="return=representation")
+                rows = self._req("POST", "timetable_items", payload, prefer="return=representation")
                 if rows:
                     return rows[0]
-            except Exception:
-                pass
-
-        item = {"id": str(uuid.uuid4()), **payload}
-        self.data["timetable"].append(item)
+            except Exception as exc:
+                self._log_err("[Supabase Timetable Write Error]", exc)
+        local_item = {"id": str(uuid.uuid4()), **payload, "created_at": datetime.now(timezone.utc).isoformat()}
+        self.local.setdefault("timetable", []).insert(0, local_item)
         self._save_local()
-        return item
+        return local_item
 
     def list_timetable(self) -> List[Dict[str, Any]]:
-        if self.cloud_enabled:
+        if self.cloud_ready:
             try:
-                return self._supabase_req("GET", "timetable_items?select=*&order=created_at.asc") or []
-            except Exception:
-                pass
-        return self.data["timetable"]
+                rows = self._req("GET", "timetable_items?select=*&order=created_at.desc&limit=50")
+                if isinstance(rows, list):
+                    return rows
+            except Exception as exc:
+                self._log_err("[Supabase Timetable Read Error]", exc)
+        return self.local.get("timetable", [])
