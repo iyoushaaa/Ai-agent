@@ -8,11 +8,13 @@ from pydantic import BaseModel
 from .agents import EwanaOrchestrator
 from .storage import HybridMemoryStore
 from .upgrader import PullRequestUpgrader
+from .multi_agent import ThreeAgentTeam
 
 app = FastAPI(title="Ewana Cloud Brain v2")
 store = HybridMemoryStore()
 orchestrator = EwanaOrchestrator(store)
 upgrader = PullRequestUpgrader()
+team = ThreeAgentTeam()
 connected_devices: Dict[str, WebSocket] = {}
 
 
@@ -134,3 +136,13 @@ async def device_socket(ws: WebSocket, device_id: str) -> None:
             await broadcast_event({"event": "device_ping", "from": device_id, "payload": raw[:200]})
     except WebSocketDisconnect:
         connected_devices.pop(device_id, None)
+
+
+class TeamRequest(BaseModel):
+    goal: str
+    github_query: str = ""
+
+@app.post("/api/team/run")
+def run_three_agents(req: TeamRequest, x_device_secret: str = Header(default="")) -> Dict[str, Any]:
+    verify_secret(x_device_secret)
+    return team.run_team(req.goal, req.github_query)
