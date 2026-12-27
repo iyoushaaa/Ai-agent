@@ -55,7 +55,15 @@ def health():
 @app.post("/api/chat")
 def chat(req: ChatRequest, x_device_secret: str = Header(default="")):
     verify_secret(x_device_secret)
+    lower = req.message.strip().lower()
+    if any(k in lower for k in ("remember", "note that", "save this", "don't forget", "postponed", "rescheduled")):
+        try:
+            saved = store.add_memory("general", req.message.strip())
+            print("[Memory Save]", saved, flush=True)
+        except Exception as e:
+            print("[Memory Save Error]", e, flush=True)
     return orchestrator.respond(req.message, in_call=req.in_call, screen_context=req.screen_context)
+
 
 
 @app.get("/api/memories")
