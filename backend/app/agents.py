@@ -56,16 +56,15 @@ class EwanaOrchestrator:
             + ("Keep your reply extra short (1-2 sentences) so it fits cleanly in a silent floating chat bubble. " if in_call else "")
             + f"Saved cloud memories: {memories}. Current timetable: {timetable}."
         )
-        full_prompt = user_message if not screen_context else f"[Screen context]: {screen_context}
-[User]: {user_message}"
+             full_prompt = user_message if not screen_context else "[Screen context]: " + screen_context + "\n[User]: " + user_message
+
 
         if self.client:
             try:
                 res = self.client.models.generate_content(
-                    model=self.model,
-                    contents=f"{system_prompt}
+                    model=self.model,                           
+                    contents=system_prompt + "\n\n" + full_prompt,
 
-{full_prompt}",
                 )
                 reply_text = (res.text or "").strip() or "Got it."
             except Exception as exc:
