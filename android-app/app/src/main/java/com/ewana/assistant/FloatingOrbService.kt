@@ -9,9 +9,13 @@ import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.view.Gravity
 import android.view.MotionEvent
@@ -27,6 +31,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 
 class FloatingOrbService : Service(), TextToSpeech.OnInitListener {
     private lateinit var wm: WindowManager
@@ -35,8 +40,13 @@ class FloatingOrbService : Service(), TextToSpeech.OnInitListener {
     private lateinit var replyView: TextView
     private lateinit var inputBox: EditText
     private var tts: TextToSpeech? = null
-    private val http = OkHttpClient()
+    private var recognizer: SpeechRecognizer? = null
+    private var pendingScreenContext: String = ""
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
+        .build()
 
     override fun onCreate() {
         super.onCreate()
@@ -53,7 +63,7 @@ class FloatingOrbService : Service(), TextToSpeech.OnInitListener {
             getSystemService(NotificationManager::class.java).createNotificationChannel(ch)
             val notif = Notification.Builder(this, channelId)
                 .setContentTitle("Ewana Assistant Active")
-                .setContentText("Floating blue orb ready (auto-silent during calls)")
+                .setContentText("Voice, on-demand screen read & silent call mode")
                 .setSmallIcon(android.R.drawable.ic_dialog_info)
                 .build()
             startForeground(101, notif)
@@ -62,8 +72,6 @@ class FloatingOrbService : Service(), TextToSpeech.OnInitListener {
 
     private fun buildFloatingOrbUI() {
         rootView = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-
-        // Draggable Floating Blue Sphere
         val orb = TextView(this).apply {
             text = "E"
             textSize = 18f
@@ -76,8 +84,6 @@ class FloatingOrbService : Service(), TextToSpeech.OnInitListener {
             }
             layoutParams = LinearLayout.LayoutParams(132, 132)
         }
-
-        // Expandable Silent/Voice Chat Bubble
         chatPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
@@ -87,35 +93,54 @@ class FloatingOrbService : Service(), TextToSpeech.OnInitListener {
                 setColor(Color.parseColor("#EE0F172A"))
                 setStroke(2, Color.parseColor("#3B82F6"))
             }
-            layoutParams = LinearLayout.LayoutParams(720, LinearLayout.LayoutParams.WRAP_CONTENT)
+            layoutParams = LinearLayout.LayoutParams(760, LinearLayout.LayoutParams.WRAP_CONTENT)
         }
-
         replyView = TextView(this).apply {
-            text = "Ewana ready. During phone calls, I automatically switch to silent text."
+            text = "Ewana ready. Tap Mic to talk or Read Screen when needed."
             setTextColor(Color.WHITE)
             textSize = 13f
         }
         inputBox = EditText(this).apply {
-            hint = "Ask Ewana (timetable, study, notes)..."
+            hint = "Ask Ewana..."
             setTextColor(Color.WHITE)
             setHintTextColor(Color.parseColor("#94A3B8"))
         }
+        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val sendBtn = Button(this).apply {
             text = "Send"
             setOnClickListener {
                 val msg = inputBox.text.toString().trim()
                 if (msg.isNotEmpty()) {
                     inputBox.setText("")
-                    sendToCloudBrain(msg)
+                    sendToCloudBrain(msg, pendingScreenContext)
+                    pendingScreenContext = ""
                 }
             }
         }
+        val micBtn = Button(this).apply {
+            text = "Mic"
+            setOnClickListener { startVoiceInput() }
+        }
+        val screenBtn = Button(this).apply {
+            text = "Screen"
+            setOnClickListener {
+                val snap = EwanaAccessibilityService.captureCurrentScreenText()
+                if (snap.isEmpty()) {
+                    replyView.text = "Enable Ewana in Accessibility settings to use Read Screen."
+                } else {
+                    pendingScreenContext = snap
+                    replyView.text = "Captured current screen text (${snap.length} chars). Ask your question now."
+                }
+            }
+        }
+        btnRow.addView(sendBtn)
+        btnRow.addView(micBtn)
+        btnRow.addView(screenBtn)
         chatPanel.addView(replyView)
         chatPanel.addView(inputBox)
-        chatPanel.addView(sendBtn)
+        chatPanel.addView(btnRow)
         rootView.addView(orb)
         rootView.addView(chatPanel)
-
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -126,7 +151,6 @@ class FloatingOrbService : Service(), TextToSpeech.OnInitListener {
             gravity = Gravity.TOP or Gravity.START
             x = 40; y = 260
         }
-
         var initX = 0; var initY = 0; var touchX = 0f; var touchY = 0f
         orb.setOnTouchListener { _, event ->
             when (event.action) {
@@ -153,37 +177,75 @@ class FloatingOrbService : Service(), TextToSpeech.OnInitListener {
         wm.addView(rootView, params)
     }
 
-    private fun sendToCloudBrain(message: String) {
+    private fun startVoiceInput() {
+        if (CallStateHelper.isUserInCall(this)) {
+            replyView.text = "In a call — mic disabled. Type silently instead."
+            return
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            replyView.text = "Speech recognition unavailable on this device."
+            return
+        }
+        mainHandler.post {
+            recognizer?.destroy()
+            recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+                setRecognitionListener(object : RecognitionListener {
+                    override fun onReadyForSpeech(params: Bundle?) { replyView.text = "Listening..." }
+                    override fun onBeginningOfSpeech() {}
+                    override fun onRmsChanged(rmsdB: Float) {}
+                    override fun onBufferReceived(buffer: ByteArray?) {}
+                    override fun onEndOfSpeech() { replyView.text = "Processing voice..." }
+                    override fun onError(error: Int) { replyView.text = "Mic error ($error). Try again." }
+                    override fun onPartialResults(partialResults: Bundle?) {}
+                    override fun onEvent(eventType: Int, params: Bundle?) {}
+                    override fun onResults(results: Bundle?) {
+                        val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        val spoken = matches?.firstOrNull()?.trim().orEmpty()
+                        if (spoken.isNotEmpty()) {
+                            inputBox.setText(spoken)
+                            sendToCloudBrain(spoken, pendingScreenContext)
+                            pendingScreenContext = ""
+                        }
+                    }
+                })
+            }
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
+            }
+            recognizer?.startListening(intent)
+        }
+    }
+
+    private fun sendToCloudBrain(message: String, screenCtx: String = "") {
         val prefs = getSharedPreferences("ewana_prefs", MODE_PRIVATE)
-        val baseUrl = prefs.getString("backend_url", "http://127.0.0.1:8000")!!.trimEnd('/')
-        val secret = prefs.getString("device_secret", "dev_secret_change_me")!!
+        val baseUrl = prefs.getString("backend_url", "https://ai-agent-ue2u.onrender.com")!!.trimEnd('/')
+        val secret = prefs.getString("device_secret", "")!!
         val inCall = CallStateHelper.isUserInCall(this)
-
-        replyView.text = if (inCall) "🔇 In Call (Silent Text Mode) · Thinking..." else "Thinking..."
-
+        replyView.text = if (inCall) "In Call (Silent Mode)..." else "Thinking..."
         Thread {
             try {
-                val json = JSONObject().put("message", message).put("in_call", inCall).toString()
+                val payload = JSONObject()
+                    .put("message", message)
+                    .put("in_call", inCall)
+                    .put("screen_context", screenCtx)
+                    .toString()
                 val req = Request.Builder()
                     .url("$baseUrl/api/chat")
                     .addHeader("X-Device-Secret", secret)
-                    .post(json.toRequestBody("application/json".toMediaType()))
+                    .post(payload.toRequestBody("application/json".toMediaType()))
                     .build()
                 http.newCall(req).execute().use { resp ->
-                    val body = resp.body?.string() ?: "{}"
-                    val parsed = JSONObject(body)
+                    val parsed = JSONObject(resp.body?.string() ?: "{}")
                     val reply = parsed.optString("reply", "No reply.")
                     val silentOnly = inCall || parsed.optString("delivery_mode") == "SILENT_TEXT_BUBBLE"
-
                     mainHandler.post {
-                        replyView.text = if (silentOnly) "🔇 $reply" else reply
-                        if (!silentOnly) {
-                            tts?.speak(reply, TextToSpeech.QUEUE_FLUSH, null, "ewana_tts")
-                        }
+                        replyView.text = if (silentOnly) "[Silent] $reply" else reply
+                        if (!silentOnly) tts?.speak(reply, TextToSpeech.QUEUE_FLUSH, null, "ewana_tts")
                     }
                 }
             } catch (e: Exception) {
-                mainHandler.post { replyView.text = "Offline or unreachable backend: ${e.message}" }
+                mainHandler.post { replyView.text = "Connection issue: ${e.message}" }
             }
         }.start()
     }
@@ -194,6 +256,7 @@ class FloatingOrbService : Service(), TextToSpeech.OnInitListener {
 
     override fun onDestroy() {
         super.onDestroy()
+        recognizer?.destroy()
         tts?.shutdown()
         if (::rootView.isInitialized) wm.removeView(rootView)
     }
